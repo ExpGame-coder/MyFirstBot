@@ -9,12 +9,16 @@ import asyncio
 # например токена бота, адреса сервера и номера порта.
 import os
 
+# IMPORT — подключает функцию загрузки переменных из файла .env.
+from dotenv import load_dotenv
+
 # IMPORT — импортирует веб-сервер web из библиотеки aiohttp.
 # Он необходим для приёма входящих запросов Telegram через Webhook.
 from aiohttp import web
 
 # IMPORT — подключает библиотеку aiohttp.
-# Используется для отправки HTTP-запросов к сервису Open-Meteo.
+# Используется для отправки HTTP-запросов к Open-Meteo (поиск городов)
+# и Visual Crossing (получение текущей погоды и прогноза).
 import aiohttp
 
 # IMPORT — импортирует класс Bot и Dispatcher из библиотеки aiogram.
@@ -36,7 +40,6 @@ from aiogram.types import (
     KeyboardButton
 )
 
-
 # TRY — пытается импортировать токен бота из файла config.py.
 try:
     from config import BOT_TOKEN
@@ -47,12 +50,13 @@ try:
 except ImportError:
     BOT_TOKEN = os.getenv("BOT_TOKEN")
 
-
 # IMPORT — импортирует функцию escape из модуля html.
 # Она заменяет специальные HTML-символы на безопасные последовательности.
 # Псевдоним h используется для сокращения записи в дальнейшем.
 from html import escape as h
 
+# METHOD CALL — загружает переменные окружения из локального файла .env.
+load_dotenv()
 
 # GLOBAL VARIABLE — создаёт объект Telegram-бота.
 # В качестве параметра передаётся токен доступа к Telegram Bot API.
@@ -66,14 +70,22 @@ dp = Dispatcher()
 # На сервере здесь должен находиться адрес размещённого приложения.
 WEBHOOK_URL = os.getenv("WEBHOOK_URL")
 
+# GLOBAL VARIABLE — получает API-ключ Visual Crossing из переменных окружения.
+# Ключ используется для авторизации запросов к погодному сервису.
+WEATHER_API_KEY = os.getenv("WEATHER_API_KEY", "")
+
+# GLOBAL CONSTANT — основной адрес Visual Crossing Timeline Weather API.
+WEATHER_API_URL = (
+    "https://weather.visualcrossing.com/"
+    "VisualCrossingWebServices/rest/services/timeline"
+)
+
 # GLOBAL CONSTANT — задаёт путь, по которому сервер принимает Webhook.
 WEBHOOK_PATH = "/webhook"
 
-# GLOBAL CONSTANT — секретный токен для проверки входящих запросов.
-# Telegram должен передавать его в заголовке запроса.
-# ВАЖНО: для реального размещения лучше хранить секрет в переменных окружения,
-# а не непосредственно в исходном коде.
-SECRET_TOKEN = "super-secret-evgeny-2026"
+# GLOBAL CONSTANT — получает секретный токен из переменных окружения Render.
+# Telegram использует его для проверки подлинности входящих запросов.
+SECRET_TOKEN = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
 
 
 # GLOBAL VARIABLE — словарь для хранения выбранных городов пользователей.
@@ -135,20 +147,29 @@ period_kb = ReplyKeyboardMarkup(
 )
 
 
-# GLOBAL CONSTANT — словарь соответствия погодных кодов Open-Meteo
-# текстовым описаниям погодных условий и эмодзи.
-# Например, код 0 означает ясную погоду, а код 95 — грозу.
-WEATHER_CODES = {
-    0: "ясно ☀️", 1: "в основном ясно 🌤️",
-    2: "переменная облачность ⛅", 3: "пасмурно ☁️",
-    45: "туман 🌫️", 48: "туман 🌫️",
-    51: "морось 🌦️", 53: "морось 🌦️", 55: "морось 🌦️",
-    61: "небольшой дождь 🌧️", 63: "дождь 🌧️", 65: "сильный дождь 🌧️",
-    71: "небольшой снег 🌨️", 73: "снег 🌨️", 75: "сильный снег ❄️",
-    80: "ливень 🌧️", 81: "ливень 🌧️", 82: "сильный ливень 🌧️",
-    95: "гроза ⛈️", 96: "гроза с градом ⛈️", 99: "гроза с градом ⛈️",
+# GLOBAL CONSTANT — словарь погодных значков Visual Crossing.
+# Ключ — идентификатор погодного условия, который возвращает API.
+# Значение — эмодзи для отображения в Telegram.
+WEATHER_ICONS = {
+    "clear-day": "☀️",
+    "clear-night": "🌙",
+    "partly-cloudy-day": "🌤️",
+    "partly-cloudy-night": "☁️",
+    "cloudy": "☁️",
+    "fog": "🌫️",
+    "rain": "🌧️",
+    "showers-day": "🌦️",
+    "showers-night": "🌧️",
+    "snow": "❄️",
+    "snow-showers-day": "🌨️",
+    "snow-showers-night": "🌨️",
+    "sleet": "🌨️",
+    "hail": "🌨️",
+    "thunder-rain": "⛈️",
+    "thunder-showers-day": "⛈️",
+    "thunder-showers-night": "⛈️",
+    "wind": "💨",
 }
-
 
 # FUNCTION — асинхронная функция поиска города.
 # Получает название города и запрашивает его географические координаты
@@ -190,54 +211,59 @@ async def find_city(city):
     return data["results"][0]
 
 
+
 # FUNCTION — асинхронная функция получения текущей погоды.
 # Принимает широту и долготу выбранного города.
-
-# FUNCTION — получает текущую погоду через Open-Meteo API.
 async def get_weather(lat, lon):
 
-    # LOCAL VARIABLE — адрес API прогноза погоды.
-    url = "https://api.open-meteo.com/v1/forecast"
+    # IF STATEMENT — проверяет наличие API-ключа.
+    if not WEATHER_API_KEY:
+        raise RuntimeError("Не найден WEATHER_API_KEY в переменных окружения.")
 
-    # LOCAL VARIABLE — параметры запроса погоды.
+    # LOCAL VARIABLE — формирует адрес запроса с координатами города.
+    url = f"{WEATHER_API_URL}/{lat},{lon}"
+
+    # LOCAL VARIABLE — задаёт параметры запроса к Visual Crossing.
     params = {
-        "latitude": lat,
-        "longitude": lon,
-        "current": "temperature_2m,apparent_temperature,weather_code,wind_speed_10m",
-        "wind_speed_unit": "ms",
-        "timezone": "auto",
+        "key": WEATHER_API_KEY,
+        "unitGroup": "metric",
+        "include": "current",
+        "lang": "ru",
+        "contentType": "json",
     }
 
-    # ASYNC CONTEXT — создаёт HTTP-сессию.
-    async with aiohttp.ClientSession() as session:
+    # LOCAL VARIABLE — устанавливает максимальное время ожидания HTTP-запроса: 20 секунд.
+    timeout = aiohttp.ClientTimeout(total=20)
+    # ASYNC CONTEXT — создаёт HTTP-сессию с ограничением времени ожидания.
+    async with aiohttp.ClientSession(timeout=timeout) as session:
 
-        # API REQUEST — отправляет запрос к Open-Meteo.
+        # API REQUEST — отправляет запрос текущей погоды.
         async with session.get(url, params=params) as response:
+
+            # IF STATEMENT — проверяет успешность HTTP-запроса.
+            if response.status != 200:
+
+                # LOCAL VARIABLE — получает текст ошибки сервера.
+                reason = await response.text()
+
+                # ERROR — сообщает о проблеме получения погоды.
+                raise RuntimeError(
+                    f"Ошибка Visual Crossing API ({response.status}): {reason}"
+                )
 
             # LOCAL VARIABLE — получает ответ API в формате JSON.
             data = await response.json()
 
-            # IF STATEMENT — проверяет HTTP-статус и наличие ошибки API.
-            if response.status != 200 or data.get("error"):
+    # IF STATEMENT — проверяет наличие текущих погодных условий.
+    if "currentConditions" not in data:
 
-                # LOCAL VARIABLE — получает описание ошибки API.
-                reason = data.get("reason", "Причина не указана")
-
-                # ERROR — выводит понятную ошибку с причиной.
-                raise RuntimeError(
-                    f"Ошибка Open-Meteo API: {reason}"
-                )
-
-    # IF STATEMENT — проверяет наличие блока текущей погоды.
-    if "current" not in data:
-
-        # ERROR — сообщает, что API не вернул ожидаемые данные.
-        raise RuntimeError(
-            f"В ответе Open-Meteo отсутствует current: {data}"
-        )
+        # ERROR — сообщает об отсутствии необходимых данных.
+        raise RuntimeError("Visual Crossing не вернул текущую погоду.")
 
     # RETURN — возвращает данные текущей погоды.
-    return data["current"]
+    return data["currentConditions"]
+
+
 
 
 # FUNCTION — асинхронная функция получения прогноза на несколько дней.
@@ -246,36 +272,105 @@ async def get_weather(lat, lon):
 # days — количество дней прогноза.
 async def get_daily(lat, lon, days):
 
-    # LOCAL VARIABLE — адрес API прогноза погоды.
-    url = "https://api.open-meteo.com/v1/forecast"
+    # IF STATEMENT — проверяет наличие API-ключа.
+    if not WEATHER_API_KEY:
+        raise RuntimeError("Не найден WEATHER_API_KEY в переменных окружения.")
 
-    # LOCAL VARIABLE — параметры запроса ежедневного прогноза.
+    # LOCAL VARIABLE — формирует адрес запроса с координатами города.
+    url = f"{WEATHER_API_URL}/{lat},{lon}"
+
+    # LOCAL VARIABLE — задаёт параметры запроса прогноза.
     params = {
-        "latitude": lat,
-        "longitude": lon,
-
-        # REQUEST PARAMETERS — максимальная температура,
-        # минимальная температура и погодный код на каждый день.
-        "daily": "temperature_2m_max,temperature_2m_min,weather_code",
-
-        # PROPERTY — задаёт количество дней прогноза.
-        "forecast_days": days,
-
-        # PROPERTY — автоматически определяет часовой пояс города.
-        "timezone": "auto",
+        "key": WEATHER_API_KEY,
+        "unitGroup": "metric",
+        "include": "days",
+        "lang": "ru",
+        "contentType": "json",
     }
 
-    # ASYNC CONTEXT — открывает HTTP-сессию.
-    async with aiohttp.ClientSession() as session:
+    # LOCAL VARIABLE — устанавливает ограничения времени ожидания HTTP-запроса.
+    timeout = aiohttp.ClientTimeout(total=20)
+
+    # ASYNC CONTEXT — создаёт HTTP-сессию с тайм-аутом 20 секунд.
+    async with aiohttp.ClientSession(timeout=timeout) as session:
 
         # API REQUEST — отправляет запрос ежедневного прогноза.
         async with session.get(url, params=params) as response:
 
-            # LOCAL VARIABLE — получает ответ API в формате JSON.
+            # IF STATEMENT — проверяет успешность HTTP-запроса.
+            if response.status != 200:
+
+                # LOCAL VARIABLE — получает описание ошибки API.
+                reason = await response.text()
+
+                # ERROR — сообщает о проблеме получения прогноза.
+                raise RuntimeError(
+                    f"Ошибка Visual Crossing API ({response.status}): {reason}"
+                )
+
+            # LOCAL VARIABLE — получает ответ сервера в формате JSON.
             data = await response.json()
 
-    # RETURN — возвращает блок с ежедневными данными.
-    return data["daily"]
+    # IF STATEMENT — проверяет наличие ежедневного прогноза.
+    if "days" not in data:
+
+        # ERROR — сообщает об отсутствии данных прогноза.
+        raise RuntimeError("Visual Crossing не вернул ежедневный прогноз.")
+
+    # LOCAL VARIABLE — оставляет только необходимое количество дней.
+    daily = data["days"][:days]
+
+    # RETURN — возвращает список погодных данных по дням.
+    return daily
+
+
+
+# FUNCTION — обрабатывает ошибки погодного сервиса.
+# message — сообщение пользователя Telegram.
+# error — объект возникшей ошибки.
+# action — название операции, во время которой произошёл сбой.
+async def report_weather_error(message: Message, error: Exception, action: str):
+
+    # LOCAL VARIABLE — преобразует ошибку в текст для записи в лог.
+    error_text = str(error)
+
+    # OUTPUT — записывает подробности ошибки в журнал Render.
+    # Это поможет определить причину сбоя при диагностике.
+    print(
+        f"[WEATHER ERROR] {action}: "
+        f"{type(error).__name__}: {error_text}"
+    )
+
+    # IF STATEMENT — проверяет, не превышен ли лимит API.
+    if "429" in error_text:
+
+        # LOCAL VARIABLE — формирует сообщение о превышении лимита.
+        user_message = (
+            "⚠️ Сервис погоды временно ограничил количество запросов.\n"
+            "Попробуй немного позже."
+        )
+
+    # ELSE IF — проверяет проблему авторизации.
+    elif "401" in error_text:
+
+        # LOCAL VARIABLE — сообщает о проблеме с API-ключом.
+        user_message = (
+            "⚠️ Не удалось авторизоваться в погодном сервисе.\n"
+            "Попробуй позже."
+        )
+
+    # ELSE — обрабатывает остальные ошибки.
+    else:
+
+        # LOCAL VARIABLE — формирует универсальное сообщение.
+        user_message = (
+            "😕 Не удалось получить данные о погоде.\n"
+            "Проверь соединение или попробуй немного позже."
+        )
+
+    # METHOD CALL — отправляет пользователю сообщение об ошибке.
+    await message.answer(user_message)
+
 
 
 # FUNCTION — формирует и отправляет пользователю прогноз погоды.
@@ -283,77 +378,108 @@ async def get_daily(lat, lon, days):
 # days — количество дней, на которое требуется прогноз.
 async def send_forecast(message: Message, days: int):
 
-    # LOCAL VARIABLE — получает ранее выбранный пользователем город.
-    # message.from_user.id используется как уникальный идентификатор пользователя.
+    # LOCAL VARIABLE — получает ранее выбранный город пользователя.
     city = USER_CITY.get(message.from_user.id)
 
-    # IF STATEMENT — проверяет, выбрал ли пользователь город.
+    # IF STATEMENT — проверяет, выбран ли город.
     if city is None:
-
-        # METHOD CALL — отправляет просьбу сначала выбрать город.
         await message.answer(
             "Сначала выбери город! 👇",
             reply_markup=city_kb
         )
-
-        # RETURN — прекращает выполнение функции,
-        # поскольку для прогноза ещё нет выбранного города.
         return
 
-    # METHOD CALL — получает координаты выбранного города.
-    place = await find_city(city)
+    # TRY — начинает блок обработки возможных ошибок API.
+    try:
 
-    # METHOD CALL — получает прогноз погоды на заданное количество дней.
-    daily = await get_daily(
-        place["latitude"],
-        place["longitude"],
-        days
-    )
+        # METHOD CALL — получает координаты выбранного города.
+        place = await find_city(city)
+
+        # IF STATEMENT — проверяет результат поиска города.
+        if place is None:
+            await message.answer("Не удалось найти выбранный город.")
+            return
+
+        # METHOD CALL — получает прогноз через Visual Crossing.
+        daily = await get_daily(
+            place["latitude"],
+            place["longitude"],
+            days
+        )
+
+    # EXCEPT — перехватывает ошибки поиска города и получения прогноза.
+    except Exception as error:
+
+        # METHOD CALL — сообщает пользователю о проблеме.
+        await report_weather_error(
+            message,
+            error,
+            "получение прогноза"
+        )
+        return
+
+    # IF STATEMENT — проверяет, получен ли прогноз.
+    if not daily:
+        await message.answer("Для этого города пока нет данных прогноза.")
+        return
 
     # LOCAL VARIABLE — создаёт список строк будущего сообщения.
-    # Первые элементы содержат заголовок и декоративный разделитель.
     lines = [
         f"📅 <b>{h(city)} · ближайшие {days} дн.</b>",
         "━━━━━━━━━━━━━━━━━━",
     ]
 
-    # LOOP — перебирает все дни, полученные от сервиса прогноза.
-    for i in range(len(daily["time"])):
+    # LOOP — перебирает каждый день прогноза.
+    for day in daily:
 
-        # LOCAL VARIABLE — получает дату конкретного дня.
-        day = daily["time"][i]
+        # LOCAL VARIABLE — получает дату прогноза.
+        date = day.get("datetime", "")
 
-        # LOCAL VARIABLE — преобразует дату из формата ГГГГ-ММ-ДД
-        # в более короткий формат ДД.ММ.
-        nice_day = f"{day[8:10]}.{day[5:7]}"
-
-        # LOCAL VARIABLE — получает максимальную температуру за день.
-        # round() округляет значение до целого числа.
-        t_max = round(daily["temperature_2m_max"][i])
-
-        # LOCAL VARIABLE — получает минимальную температуру за день.
-        t_min = round(daily["temperature_2m_min"][i])
-
-        # LOCAL VARIABLE — преобразует погодный код в текстовое описание.
-        # Если код отсутствует в словаре, используется значение "🤷".
-        desc = WEATHER_CODES.get(
-            daily["weather_code"][i],
-            "🤷"
+        # LOCAL VARIABLE — преобразует дату в формат ДД.ММ.
+        nice_day = (
+            f"{date[8:10]}.{date[5:7]}"
+            if len(date) >= 10
+            else "—"
         )
 
-        # METHOD CALL — добавляет информацию о дне в список строк.
-        # +d позволяет отображать знак плюса у положительной температуры.
+        # LOCAL VARIABLE — получает максимальную температуру.
+        t_max = day.get("tempmax")
+
+        # LOCAL VARIABLE — получает минимальную температуру.
+        t_min = day.get("tempmin")
+
+        # LOCAL VARIABLE — проверяет наличие максимальной температуры.
+        t_max_text = (
+            f"{round(t_max):+d}°"
+            if isinstance(t_max, (int, float))
+            else "—"
+        )
+
+        # LOCAL VARIABLE — проверяет наличие минимальной температуры.
+        t_min_text = (
+            f"{round(t_min):+d}°"
+            if isinstance(t_min, (int, float))
+            else "—"
+        )
+
+        # LOCAL VARIABLE — получает описание погодных условий.
+        desc = h(str(day.get("conditions") or "Нет данных"))
+
+        # LOCAL VARIABLE — получает идентификатор погодного значка.
+        icon = WEATHER_ICONS.get(day.get("icon"), "🌤️")
+
+        # METHOD CALL — добавляет информацию о дне в список.
         lines.append(
-            f"{nice_day}  {desc}  <b>{t_max:+d}°</b> / {t_min:+d}°"
+            f"{nice_day}  {icon} {desc}  "
+            f"<b>{t_max_text}</b> / {t_min_text}"
         )
 
-    # METHOD CALL — объединяет строки через перенос строки
-    # и отправляет готовый прогноз пользователю.
-    # parse_mode="HTML" разрешает использовать HTML-разметку.
+    # METHOD CALL — объединяет строки и отправляет прогноз пользователю.
     await message.answer(
         "\n".join(lines),
         parse_mode="HTML"
     )
+
 
 
 # FUNCTION — получает и отправляет пользователю текущую погоду.
@@ -361,59 +487,93 @@ async def send_forecast(message: Message, days: int):
 # city — название города, для которого требуется узнать погоду.
 async def show_current(message: Message, city: str):
 
-    # METHOD CALL — ищет город и получает его координаты.
-    place = await find_city(city)
+    # TRY — начинает обработку возможных ошибок API.
+    try:
 
-    # IF STATEMENT — проверяет, удалось ли найти указанный город.
-    if place is None:
+        # METHOD CALL — ищет город и получает его координаты.
+        place = await find_city(city)
 
-        # METHOD CALL — сообщает пользователю, что город не найден.
-        await message.answer(
-            f"Не нашёл город «{city}» 😕\n"
-            "Нажми кнопку или напиши другой город:"
+        # IF STATEMENT — проверяет, удалось ли найти город.
+        if place is None:
+            await message.answer(
+                f"Не нашёл город «{h(city)}» 😕\n"
+                "Нажми кнопку или напиши другой город:"
+            )
+            return
+
+        # METHOD CALL — получает текущую погоду через Visual Crossing.
+        current = await get_weather(
+            place["latitude"],
+            place["longitude"]
         )
 
-        # RETURN — завершает функцию, если город не найден.
+    # EXCEPT — перехватывает ошибки поиска и получения погоды.
+    except Exception as error:
+
+        # METHOD CALL — сообщает пользователю о проблеме.
+        await report_weather_error(
+            message,
+            error,
+            "получение текущей погоды"
+        )
         return
 
     # DICTIONARY UPDATE — сохраняет выбранный город пользователя.
-    # Это позволяет использовать его при последующем запросе прогноза.
     USER_CITY[message.from_user.id] = city
 
-    # METHOD CALL — получает текущую погоду по координатам города.
-    current = await get_weather(
-        place["latitude"],
-        place["longitude"]
+    # LOCAL VARIABLE — получает текстовое описание погоды.
+    desc = h(str(current.get("conditions") or "Нет данных"))
+
+    # LOCAL VARIABLE — получает подходящий погодный значок.
+    icon = WEATHER_ICONS.get(current.get("icon"), "🌤️")
+
+    # LOCAL VARIABLE — получает текущую температуру.
+    temperature = current.get("temp")
+
+    # LOCAL VARIABLE — получает ощущаемую температуру.
+    feels_like = current.get("feelslike")
+
+    # LOCAL VARIABLE — получает скорость ветра.
+    wind_speed = current.get("windspeed")
+
+    # IF STATEMENT — проверяет наличие текущей температуры.
+    temperature_text = (
+        f"{temperature:.1f}°C"
+        if isinstance(temperature, (int, float))
+        else "Нет данных"
     )
 
-    # LOCAL VARIABLE — преобразует погодный код в текстовое описание.
-    desc = WEATHER_CODES.get(
-        current["weather_code"],
-        "🤷"
+    # IF STATEMENT — проверяет наличие ощущаемой температуры.
+    feels_like_text = (
+        f"{feels_like:.1f}°C"
+        if isinstance(feels_like, (int, float))
+        else "Нет данных"
     )
 
-    # DICTIONARY UPDATE — сохраняет текущий этап диалога.
-    # Значение period означает, что пользователь должен выбрать
-    # период прогноза погоды.
+    # IF STATEMENT — проверяет наличие скорости ветра.
+    wind_speed_text = (
+        f"{wind_speed:.1f} км/ч"
+        if isinstance(wind_speed, (int, float))
+        else "Нет данных"
+    )
+
+    # DICTIONARY UPDATE — сохраняет этап выбора периода прогноза.
     USER_STEP[message.from_user.id] = "period"
 
     # METHOD CALL — отправляет пользователю текущую погоду.
     await message.answer(
         f"🌦 <b>Погода · {h(place['name'])}</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🌡 Сейчас: <b>{current['temperature_2m']}°C</b>\n"
-        f"🤗 Ощущается: {current['apparent_temperature']}°C\n"
-        f"☁️ Небо: {desc}\n"
-        f"💨 Ветер: {current['wind_speed_10m']} м/с\n"
+        f"🌡 Сейчас: <b>{temperature_text}</b>\n"
+        f"🤗 Ощущается: {feels_like_text}\n"
+        f"☁️ Небо: {icon} {desc}\n"
+        f"💨 Ветер: {wind_speed_text}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"<i>Выбери период прогноза 👇</i>",
-
-        # PROPERTY — включает HTML-форматирование сообщения.
         parse_mode="HTML",
-
-        # PROPERTY — показывает клавиатуру выбора периода прогноза.
         reply_markup=period_kb
     )
+
 
 
 # HANDLER — регистрирует обработчик команды /start.
@@ -533,12 +693,20 @@ async def handle_webhook(request):
     return web.Response(text="OK")
 
 
+
 # FUNCTION — главная асинхронная функция запуска приложения.
 async def main():
 
     # IF STATEMENT — проверяет, задан ли адрес Webhook.
     # Если адрес существует, программа запускается в режиме сервера.
     if WEBHOOK_URL:
+
+        # IF STATEMENT — проверяет наличие секретного токена Webhook.
+        # Если токен отсутствует, запуск сервера прекращается.
+        if not SECRET_TOKEN:
+            raise RuntimeError(
+                "Не задан TELEGRAM_WEBHOOK_SECRET в переменных окружения."
+            )
 
         # METHOD CALL — регистрирует Webhook в Telegram.
         # Telegram будет отправлять обновления на указанный адрес.
@@ -572,21 +740,22 @@ async def main():
         # METHOD CALL — запускает веб-сервер.
         await site.start()
 
-        # ASYNC WAIT — создаёт событие, ожидание которого не завершается.
-        # Благодаря этому сервер продолжает работать,
-        # принимая входящие запросы Telegram.
+        # ASYNC WAIT — ожидает входящие запросы Telegram.
         await asyncio.Event().wait()
 
     # ELSE — если WEBHOOK_URL не задан,
     # программа запускается в локальном режиме.
     else:
 
+        # METHOD CALL — удаляет активный Webhook перед локальным запуском.
+        # Это необходимо, чтобы Telegram разрешил использовать Long Polling.
+        await bot.delete_webhook(drop_pending_updates=True)
+
         # METHOD CALL — запускает Long Polling.
-        # Бот самостоятельно обращается к Telegram и получает новые сообщения.
+        # Бот самостоятельно получает новые сообщения от Telegram.
         await dp.start_polling(bot)
 
 
 # PROGRAM ENTRY POINT — запускает главную асинхронную функцию.
-# asyncio.run() создаёт цикл событий, выполняет main()
-# и завершает работу цикла после выхода из функции.
+# asyncio.run() создаёт цикл событий и выполняет main().
 asyncio.run(main())

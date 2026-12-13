@@ -192,40 +192,51 @@ async def find_city(city):
 
 # FUNCTION — асинхронная функция получения текущей погоды.
 # Принимает широту и долготу выбранного города.
+
+# FUNCTION — получает текущую погоду через Open-Meteo API.
 async def get_weather(lat, lon):
 
-    # LOCAL VARIABLE — адрес API прогноза погоды Open-Meteo.
+    # LOCAL VARIABLE — адрес API прогноза погоды.
     url = "https://api.open-meteo.com/v1/forecast"
 
-    # LOCAL VARIABLE — параметры запроса текущей погоды.
+    # LOCAL VARIABLE — параметры запроса погоды.
     params = {
         "latitude": lat,
         "longitude": lon,
-
-        # REQUEST PARAMETERS — запрашиваемые погодные показатели:
-        # температура, ощущаемая температура, погодный код и скорость ветра.
-        "current": (
-            "temperature_2m,apparent_temperature,"
-            "weather_code,wind_speed_10m"
-        ),
-
-        # PROPERTY — задаёт единицу измерения скорости ветра: м/с.
+        "current": "temperature_2m,apparent_temperature,weather_code,wind_speed_10m",
         "wind_speed_unit": "ms",
-
-        # PROPERTY — автоматически определяет часовой пояс города.
         "timezone": "auto",
     }
 
     # ASYNC CONTEXT — создаёт HTTP-сессию.
     async with aiohttp.ClientSession() as session:
 
-        # API REQUEST — отправляет запрос текущей погоды.
+        # API REQUEST — отправляет запрос к Open-Meteo.
         async with session.get(url, params=params) as response:
 
-            # LOCAL VARIABLE — получает данные ответа в формате JSON.
+            # LOCAL VARIABLE — получает ответ API в формате JSON.
             data = await response.json()
 
-    # RETURN — возвращает только блок текущей погоды.
+            # IF STATEMENT — проверяет HTTP-статус и наличие ошибки API.
+            if response.status != 200 or data.get("error"):
+
+                # LOCAL VARIABLE — получает описание ошибки API.
+                reason = data.get("reason", "Причина не указана")
+
+                # ERROR — выводит понятную ошибку с причиной.
+                raise RuntimeError(
+                    f"Ошибка Open-Meteo API: {reason}"
+                )
+
+    # IF STATEMENT — проверяет наличие блока текущей погоды.
+    if "current" not in data:
+
+        # ERROR — сообщает, что API не вернул ожидаемые данные.
+        raise RuntimeError(
+            f"В ответе Open-Meteo отсутствует current: {data}"
+        )
+
+    # RETURN — возвращает данные текущей погоды.
     return data["current"]
 
 
